@@ -714,6 +714,8 @@ function AppContent({
   const [btShellEntries, setBtShellEntries] = useState<BtShellEntry[]>([]);
   const [btShellPrompt, setBtShellPrompt] = useState<string>('');
   const [isBtShellRunning, setIsBtShellRunning] = useState<boolean>(false);
+  const [btReloadNeeded, setBtReloadNeeded] = useState<boolean>(false);
+  const [isRestartingRobotBt, setIsRestartingRobotBt] = useState<boolean>(false);
 
   // Interactive Motor Calibration Studio States
   const [motorCalibration, setMotorCalibration] = useState<MotorCalibrationMap>(
@@ -740,9 +742,38 @@ function AppContent({
   const btRepairPatchInFlightRef = useRef<boolean>(false);
   const btRepairPatchActiveRef = useRef<boolean>(false);
   const btRepairPatchOutputRef = useRef<string>('');
+  const btSshEnabledRef = useRef<boolean>(false);
+  const userDesiredBtSshRef = useRef<boolean>(false);
+  const btRepairNeedSshEnableRef = useRef<boolean>(false);
+  const btRepairNeedSshRestoreOffRef = useRef<boolean>(false);
+  const btReloadCommandInFlightRef = useRef<boolean>(false);
   const btSubscription = useRef<any>(null);
   const logsScrollViewRef = useRef<any>(null);
   const pulseAnim = useRef(new Animated.Value(0.4)).current;
+
+  useEffect(() => {
+    const releaseActiveLink = () => {
+      if (activeConnection.current) {
+        const conn = activeConnection.current;
+        activeConnection.current = null;
+        try {
+          void conn.disconnect();
+        } catch {}
+      }
+    };
+    const win = (globalThis as any).window;
+    if (win && typeof win.addEventListener === 'function') {
+      win.addEventListener('pagehide', releaseActiveLink);
+      win.addEventListener('beforeunload', releaseActiveLink);
+    }
+    return () => {
+      if (win && typeof win.removeEventListener === 'function') {
+        win.removeEventListener('pagehide', releaseActiveLink);
+        win.removeEventListener('beforeunload', releaseActiveLink);
+      }
+      releaseActiveLink();
+    };
+  }, []);
 
   useEffect(() => {
     Animated.loop(
@@ -794,6 +825,108 @@ function AppContent({
     return nameA.localeCompare(nameB);
   });
 
+  const sendSilentJsonCommand = async (obj: any) => {
+    if (!activeConnection.current) return;
+    try {
+      await activeConnection.current.send(JSON.stringify(obj) + '\n');
+    } catch {}
+  };
+
+  const dispatchBtRepairShellPatch = (scheduledAttemptId: number) => {
+    if (!activeConnection.current || connectionAttemptIdRef.current !== scheduledAttemptId) return;
+    const btRepairPyScript = [
+      'from pathlib import Path',
+      'import glob, os, re, sys',
+      'try:',
+      '  ch = False',
+      '  reload_marker = Path("/run/gigi_bt_jw_unreloaded")',
+      '  ok = 0',
+      '  h = Path("/home/orangepi/Code/gigi/Setup/start_bluetooth_hub.sh")',
+      '  if h.exists():',
+      '    s = h.read_text(encoding="utf-8")',
+      '    if not re.search(r"^(?!\\s*#)[^\\n]*JustWorksRepairing\\s*=\\s*always\\b", s, re.M):',
+      '      if re.search(r"^(?!\\s*#)([^\\n]*)JustWorksRepairing\\s*=\\s*\\w+", s, re.M):',
+      '        h.write_text(re.sub(r"^(?!\\s*#)([^\\n]*)JustWorksRepairing\\s*=\\s*\\w+", r"\\1JustWorksRepairing = always", s, count=1, flags=re.M), encoding="utf-8")',
+      '        ch = True',
+      '      elif "Name = %s\\\\n[Policy]" in s:',
+      '        h.write_text(s.replace("Name = %s\\\\n[Policy]", "Name = %s\\\\nJustWorksRepairing = always\\\\n[Policy]", 1), encoding="utf-8")',
+      '        ch = True',
+      '      elif "Name = %s\\n[Policy]" in s:',
+      '        h.write_text(s.replace("Name = %s\\n[Policy]", "Name = %s\\nJustWorksRepairing = always\\n[Policy]", 1), encoding="utf-8")',
+      '        ch = True',
+      '      else:',
+      '        raise RuntimeError("start_bluetooth_hub.sh main.conf template not found")',
+      '    ok += 1',
+      '  m = Path("/etc/bluetooth/main.conf")',
+      '  if m.exists():',
+      '    c = m.read_text(encoding="utf-8")',
+      '    if not re.search(r"^\\s*JustWorksRepairing\\s*=\\s*always\\b", c, re.M):',
+      '      if re.search(r"^\\s*#?\\s*JustWorksRepairing\\s*=.*$", c, re.M):',
+      '        c = re.sub(r"^\\s*#?\\s*JustWorksRepairing\\s*=.*$", "JustWorksRepairing = always", c, count=1, flags=re.M)',
+      '      elif re.search(r"^\\s*\\[General\\]\\s*$", c, re.M):',
+      '        c = re.sub(r"^(\\s*\\[General\\]\\s*)$", r"\\1\\nJustWorksRepairing = always", c, count=1, flags=re.M)',
+      '      else:',
+      '        c = "[General]\\nJustWorksRepairing = always\\n" + c',
+      '      m.write_text(c, encoding="utf-8")',
+      '      reload_marker.write_text("1", encoding="utf-8")',
+      '      ch = True',
+      '    ok += 1',
+      '  for ip in sorted(glob.glob("/var/lib/bluetooth/*/*/info")):',
+      '    ip_path = Path(ip)',
+      '    it = ip_path.read_text(encoding="utf-8", errors="replace")',
+      '    orig_it = it',
+      '    if "Blocked=true" in it:',
+      '      it = it.replace("Blocked=true", "Blocked=false")',
+      '    if "Trusted=false" in it:',
+      '      it = it.replace("Trusted=false", "Trusted=true")',
+      '    elif "Trusted=true" not in it and "[General]" in it:',
+      '      it = it.replace("[General]\\n", "[General]\\nTrusted=true\\n", 1)',
+      '    if it != orig_it:',
+      '      ip_path.write_text(it, encoding="utf-8")',
+      '      reload_marker.write_text("1", encoding="utf-8")',
+      '      ch = True',
+      '  if ok == 0:',
+      '    raise RuntimeError("Bluetooth config files not found")',
+      '  os.sync()',
+      '  unreloaded = reload_marker.exists()',
+      '  if ch and unreloaded:',
+      '    print("GIGI_BT_PATCH:APPLIED_NEEDS_RELOAD")',
+      '  elif unreloaded:',
+      '    print("GIGI_BT_PATCH:NEEDS_RELOAD")',
+      '  elif ch:',
+      '    print("GIGI_BT_PATCH:APPLIED")',
+      '  else:',
+      '    print("GIGI_BT_PATCH:ALREADY_OK")',
+      'except Exception as e:',
+      '  print("GIGI_BT_PATCH:ERROR:" + str(e))',
+      '  sys.exit(1)',
+    ].join('\n');
+    const btRepairB64 = btoa(btRepairPyScript);
+    const btRepairHotfixCmd = `sudo python3 -c "import base64; exec(base64.b64decode('${btRepairB64}').decode('utf-8'))" # GIGI_BT_PATCH:`;
+    btRepairPatchInFlightRef.current = true;
+    btRepairPatchOutputRef.current = '';
+    if (btRepairPatchTimeoutRef.current) clearTimeout(btRepairPatchTimeoutRef.current);
+    btRepairPatchTimeoutRef.current = setTimeout(() => {
+      btRepairPatchTimeoutRef.current = null;
+      if (btRepairPatchInFlightRef.current || btRepairNeedSshEnableRef.current) {
+        btRepairNeedSshEnableRef.current = false;
+        btRepairPatchActiveRef.current = false;
+        btRepairPatchInFlightRef.current = false;
+        btRepairPatchOutputRef.current = '';
+        if (btRepairNeedSshRestoreOffRef.current && !userDesiredBtSshRef.current) {
+          void sendSilentJsonCommand({ command: 'bt_ssh', enabled: false });
+        } else {
+          btRepairNeedSshRestoreOffRef.current = false;
+        }
+        addLog(
+          'Bluetooth auto-patch did not get a shell response (this robot may be running an older daemon without bt_shell).',
+          'info'
+        );
+      }
+    }, 10000);
+    void sendSilentJsonCommand({ command: 'bt_shell', cmd: btRepairHotfixCmd });
+  };
+
   // Handle incoming robot transport data
   const handleIncomingData = (dataStr: string) => {
     const normalized = dataStr.replace(/\r/g, '\n');
@@ -832,6 +965,11 @@ function AppContent({
       setWifiStatus(msg.wifi);
     }
     if (msg.bt_ssh) {
+      const incomingEnabled = Boolean(msg.bt_ssh.enabled);
+      btSshEnabledRef.current = incomingEnabled;
+      if (!btRepairNeedSshEnableRef.current && !btRepairNeedSshRestoreOffRef.current) {
+        userDesiredBtSshRef.current = incomingEnabled;
+      }
       setBtSshStatus(msg.bt_ssh);
       if (msg.bt_ssh.shell_prompt) {
         setBtShellPrompt(msg.bt_ssh.shell_prompt);
@@ -846,67 +984,27 @@ function AppContent({
       btRepairPatchTimerRef.current = setTimeout(() => {
         btRepairPatchTimerRef.current = null;
         if (!activeConnection.current || connectionAttemptIdRef.current !== scheduledAttemptId) return;
-        const btRepairPyScript = [
-          'from pathlib import Path',
-          'import os, re, sys',
-          'try:',
-          '  ch = False',
-          '  ok = 0',
-          '  h = Path("/home/orangepi/Code/gigi/Setup/start_bluetooth_hub.sh")',
-          '  if h.exists():',
-          '    s = h.read_text(encoding="utf-8")',
-          '    if not re.search(r"^(?!\\s*#)[^\\n]*JustWorksRepairing\\s*=\\s*always\\b", s, re.M):',
-          '      if re.search(r"^(?!\\s*#)([^\\n]*)JustWorksRepairing\\s*=\\s*\\w+", s, re.M):',
-          '        h.write_text(re.sub(r"^(?!\\s*#)([^\\n]*)JustWorksRepairing\\s*=\\s*\\w+", r"\\1JustWorksRepairing = always", s, count=1, flags=re.M), encoding="utf-8")',
-          '        ch = True',
-          '      elif "Name = %s\\\\n[Policy]" in s:',
-          '        h.write_text(s.replace("Name = %s\\\\n[Policy]", "Name = %s\\\\nJustWorksRepairing = always\\\\n[Policy]", 1), encoding="utf-8")',
-          '        ch = True',
-          '      elif "Name = %s\\n[Policy]" in s:',
-          '        h.write_text(s.replace("Name = %s\\n[Policy]", "Name = %s\\nJustWorksRepairing = always\\n[Policy]", 1), encoding="utf-8")',
-          '        ch = True',
-          '      else:',
-          '        raise RuntimeError("start_bluetooth_hub.sh main.conf template not found")',
-          '    ok += 1',
-          '  m = Path("/etc/bluetooth/main.conf")',
-          '  if m.exists():',
-          '    c = m.read_text(encoding="utf-8")',
-          '    if not re.search(r"^\\s*JustWorksRepairing\\s*=\\s*always\\b", c, re.M):',
-          '      if re.search(r"^\\s*#?\\s*JustWorksRepairing\\s*=.*$", c, re.M):',
-          '        c = re.sub(r"^\\s*#?\\s*JustWorksRepairing\\s*=.*$", "JustWorksRepairing = always", c, count=1, flags=re.M)',
-          '      elif re.search(r"^\\s*\\[General\\]\\s*$", c, re.M):',
-          '        c = re.sub(r"^(\\s*\\[General\\]\\s*)$", r"\\1\\nJustWorksRepairing = always", c, count=1, flags=re.M)',
-          '      else:',
-          '        c = "[General]\\nJustWorksRepairing = always\\n" + c',
-          '      m.write_text(c, encoding="utf-8")',
-          '      ch = True',
-          '    ok += 1',
-          '  if ok == 0:',
-          '    raise RuntimeError("Bluetooth config files not found")',
-          '  os.sync()',
-          '  print("GIGI_BT_PATCH:" + ("APPLIED" if ch else "ALREADY_OK"))',
-          'except Exception as e:',
-          '  print("GIGI_BT_PATCH:ERROR:" + str(e))',
-          '  sys.exit(1)',
-        ].join('\n');
-        const btRepairB64 = btoa(btRepairPyScript);
-        const btRepairHotfixCmd = `sudo python3 -c "import base64; exec(base64.b64decode('${btRepairB64}').decode('utf-8'))" # GIGI_BT_PATCH:`;
-        btRepairPatchInFlightRef.current = true;
-        btRepairPatchOutputRef.current = '';
-        if (btRepairPatchTimeoutRef.current) clearTimeout(btRepairPatchTimeoutRef.current);
-        btRepairPatchTimeoutRef.current = setTimeout(() => {
-          btRepairPatchTimeoutRef.current = null;
-          if (btRepairPatchInFlightRef.current) {
-            btRepairPatchActiveRef.current = false;
-            btRepairPatchInFlightRef.current = false;
-            btRepairPatchOutputRef.current = '';
-            addLog(
-              'Bluetooth auto-patch did not get a shell response (this robot may be running an older daemon without bt_shell).',
-              'info'
-            );
-          }
-        }, 8000);
-        sendJsonCommand({ command: 'bt_shell', cmd: btRepairHotfixCmd });
+        if (btSshEnabledRef.current) {
+          btRepairNeedSshEnableRef.current = false;
+          btRepairNeedSshRestoreOffRef.current = false;
+          dispatchBtRepairShellPatch(scheduledAttemptId);
+        } else {
+          btRepairNeedSshEnableRef.current = true;
+          btRepairNeedSshRestoreOffRef.current = true;
+          if (btRepairPatchTimeoutRef.current) clearTimeout(btRepairPatchTimeoutRef.current);
+          btRepairPatchTimeoutRef.current = setTimeout(() => {
+            btRepairPatchTimeoutRef.current = null;
+            if (btRepairNeedSshEnableRef.current) {
+              btRepairNeedSshEnableRef.current = false;
+              btRepairNeedSshRestoreOffRef.current = false;
+              addLog(
+                'Bluetooth auto-patch skipped (this robot may be running an older daemon without bt_ssh).',
+                'info'
+              );
+            }
+          }, 8000);
+          void sendSilentJsonCommand({ command: 'bt_ssh', enabled: true });
+        }
       }, 1200);
     };
 
@@ -1206,10 +1304,47 @@ function AppContent({
         Alert.alert('Hotspot Error', msg.message || 'Failed to toggle Gigi Wi-Fi router.');
       }
     } else if (msg.status === 'bt_ssh_result') {
+      const nextEnabled = Boolean(msg.enabled);
+      btSshEnabledRef.current = nextEnabled;
+      if (btRepairNeedSshEnableRef.current) {
+        btRepairNeedSshEnableRef.current = false;
+        if (msg.success && nextEnabled) {
+          if (msg.shell_prompt) {
+            setBtShellPrompt(msg.shell_prompt);
+          }
+          dispatchBtRepairShellPatch(connectionAttemptIdRef.current);
+          return;
+        }
+        btRepairNeedSshRestoreOffRef.current = false;
+        if (btRepairPatchTimeoutRef.current) {
+          clearTimeout(btRepairPatchTimeoutRef.current);
+          btRepairPatchTimeoutRef.current = null;
+        }
+        addLog('Bluetooth auto-patch skipped (could not enable temporary Bluetooth shell).', 'info');
+        return;
+      }
+      if (btReloadCommandInFlightRef.current && msg.success && nextEnabled) {
+        const reloadPy = [
+          'import os, subprocess',
+          'if os.path.exists("/run/gigi_bt_jw_unreloaded"):',
+          '  os.unlink("/run/gigi_bt_jw_unreloaded")',
+          'subprocess.Popen(["/bin/bash", "-c", "sleep 1.2 && systemctl restart bluetooth.service && sleep 2.0 && systemctl restart gigi-bluetooth.service"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)',
+          'print("GIGI_BT_RELOAD_STARTED")',
+        ].join('\n');
+        const reloadCmd = `sudo python3 -c "import base64; exec(base64.b64decode('${btoa(reloadPy)}').decode('utf-8'))" # GIGI_BT_RELOAD:`;
+        void sendSilentJsonCommand({ command: 'bt_shell', cmd: reloadCmd });
+        return;
+      }
+      if (btRepairNeedSshRestoreOffRef.current && !userDesiredBtSshRef.current && !nextEnabled) {
+        btRepairNeedSshRestoreOffRef.current = false;
+        setBtSshStatus((prev) => (prev ? { ...prev, enabled: false } : prev));
+        return;
+      }
       setIsTogglingBtSsh(false);
+      userDesiredBtSshRef.current = nextEnabled;
       if (msg.success) {
         setBtSshStatus({
-          enabled: Boolean(msg.enabled),
+          enabled: nextEnabled,
           channel: msg.channel || 2,
           bt_name: msg.bt_name,
           bt_mac: msg.bt_mac,
@@ -1221,19 +1356,23 @@ function AppContent({
         if (msg.shell_prompt) {
           setBtShellPrompt(msg.shell_prompt);
         }
-        if (!msg.enabled) {
+        if (!nextEnabled) {
           setIsBtShellRunning(false);
         }
         addLog(
-          msg.message || (msg.enabled ? 'Bluetooth SSH terminal enabled.' : 'Bluetooth SSH disabled.'),
-          msg.enabled ? 'success' : 'info'
+          msg.message || (nextEnabled ? 'Bluetooth SSH terminal enabled.' : 'Bluetooth SSH disabled.'),
+          nextEnabled ? 'success' : 'info'
         );
       } else {
         addLog(`Bluetooth SSH error: ${msg.message || 'Failed to toggle Bluetooth SSH.'}`, 'error');
         Alert.alert('Bluetooth SSH Error', msg.message || 'Failed to toggle Bluetooth SSH.');
       }
     } else if (msg.status === 'bt_shell_started') {
-      if (btRepairPatchInFlightRef.current && String(msg.command || '').includes('GIGI_BT_PATCH:')) {
+      const cmdStr = String(msg.command || '');
+      if (
+        (btRepairPatchInFlightRef.current && cmdStr.includes('GIGI_BT_PATCH:')) ||
+        (btReloadCommandInFlightRef.current && cmdStr.includes('GIGI_BT_RELOAD:'))
+      ) {
         btRepairPatchActiveRef.current = true;
         if (msg.prompt) {
           setBtShellPrompt(msg.prompt);
@@ -1264,9 +1403,11 @@ function AppContent({
       });
     } else if (msg.status === 'bt_shell_output') {
       const chunk = typeof msg.data === 'string' ? msg.data : '';
+      const cmdStr = String(msg.command || '');
       if (
         btRepairPatchActiveRef.current ||
-        (btRepairPatchInFlightRef.current && String(msg.command || '').includes('GIGI_BT_PATCH:'))
+        (btRepairPatchInFlightRef.current && cmdStr.includes('GIGI_BT_PATCH:')) ||
+        (btReloadCommandInFlightRef.current && cmdStr.includes('GIGI_BT_RELOAD:'))
       ) {
         btRepairPatchOutputRef.current += chunk;
         return;
@@ -1297,27 +1438,66 @@ function AppContent({
         });
       }
     } else if (msg.status === 'bt_shell_result') {
+      const cmdStr = String(msg.command || '');
+      const outStr = typeof msg.output === 'string' ? msg.output : '';
+      if (
+        btReloadCommandInFlightRef.current &&
+        (cmdStr.includes('GIGI_BT_RELOAD:') ||
+          outStr.includes('GIGI_BT_RELOAD_STARTED') ||
+          btRepairPatchOutputRef.current.includes('GIGI_BT_RELOAD_STARTED'))
+      ) {
+        btReloadCommandInFlightRef.current = false;
+        btRepairPatchActiveRef.current = false;
+        btRepairPatchOutputRef.current = '';
+        setBtReloadNeeded(false);
+        setIsRestartingRobotBt(false);
+        disconnectFromGigi();
+        addLog(
+          'Restarting Gigi Bluetooth service (~8s). Once restarted, any previously paired computer can connect!',
+          'success'
+        );
+        return;
+      }
       if (
         btRepairPatchActiveRef.current ||
         (btRepairPatchInFlightRef.current &&
-          (String(msg.command || '').includes('GIGI_BT_PATCH:') ||
-            String(msg.output || '').includes('GIGI_BT_PATCH:') ||
+          (cmdStr.includes('GIGI_BT_PATCH:') ||
+            outStr.includes('GIGI_BT_PATCH:') ||
             btRepairPatchOutputRef.current.includes('GIGI_BT_PATCH:')))
       ) {
         if (btRepairPatchTimeoutRef.current) {
           clearTimeout(btRepairPatchTimeoutRef.current);
           btRepairPatchTimeoutRef.current = null;
         }
-        const combinedOut = `${btRepairPatchOutputRef.current}\n${typeof msg.output === 'string' ? msg.output : ''}`;
+        const combinedOut = `${btRepairPatchOutputRef.current}\n${outStr}`;
         btRepairPatchActiveRef.current = false;
         btRepairPatchInFlightRef.current = false;
         btRepairPatchOutputRef.current = '';
         if (msg.prompt) {
           setBtShellPrompt(msg.prompt);
         }
-        if (combinedOut.includes('GIGI_BT_PATCH:APPLIED')) {
-          addLog('Bluetooth re-pairing fix applied & synced to eMMC (safe to reboot Gigi).', 'success');
+        if (btRepairNeedSshRestoreOffRef.current && !userDesiredBtSshRef.current) {
+          void sendSilentJsonCommand({ command: 'bt_ssh', enabled: false });
+        } else {
+          btRepairNeedSshRestoreOffRef.current = false;
+        }
+        if (combinedOut.includes('GIGI_BT_PATCH:APPLIED_NEEDS_RELOAD')) {
+          setBtReloadNeeded(true);
+          addLog(
+            'Bluetooth re-pairing fix staged on Gigi — click "Apply & Restart Gigi Bluetooth" above (or reboot Gigi) so previously paired computers can reconnect.',
+            'success'
+          );
+        } else if (combinedOut.includes('GIGI_BT_PATCH:NEEDS_RELOAD')) {
+          setBtReloadNeeded(true);
+          addLog(
+            'Bluetooth re-pairing config is on disk, awaiting Bluetooth service reload (click "Apply & Restart Gigi Bluetooth" above or reboot Gigi).',
+            'info'
+          );
+        } else if (combinedOut.includes('GIGI_BT_PATCH:APPLIED')) {
+          setBtReloadNeeded(false);
+          addLog('Bluetooth re-pairing fix applied & synced to eMMC.', 'success');
         } else if (combinedOut.includes('GIGI_BT_PATCH:ALREADY_OK')) {
+          setBtReloadNeeded(false);
           addLog('Bluetooth re-pairing fix already active on Gigi (eMMC synced).', 'info');
         } else {
           const errMatch = combinedOut.match(/GIGI_BT_PATCH:ERROR:(.*)/);
@@ -1487,8 +1667,42 @@ function AppContent({
   };
 
   const handleToggleBtSsh = (enabled: boolean) => {
+    userDesiredBtSshRef.current = enabled;
+    btRepairNeedSshRestoreOffRef.current = false;
     setIsTogglingBtSsh(true);
     sendJsonCommand({ command: 'bt_ssh', enabled });
+  };
+
+  const handleRestartRobotBluetooth = () => {
+    if (!activeConnection.current || isRestartingRobotBt) return;
+    setIsRestartingRobotBt(true);
+    btReloadCommandInFlightRef.current = true;
+    btRepairPatchOutputRef.current = '';
+    if (btSshEnabledRef.current) {
+      const reloadPy = [
+        'import os, subprocess',
+        'if os.path.exists("/run/gigi_bt_jw_unreloaded"):',
+        '  os.unlink("/run/gigi_bt_jw_unreloaded")',
+        'subprocess.Popen(["/bin/bash", "-c", "sleep 1.2 && systemctl restart bluetooth.service && sleep 2.0 && systemctl restart gigi-bluetooth.service"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)',
+        'print("GIGI_BT_RELOAD_STARTED")',
+      ].join('\n');
+      const reloadCmd = `sudo python3 -c "import base64; exec(base64.b64decode('${btoa(reloadPy)}').decode('utf-8'))" # GIGI_BT_RELOAD:`;
+      void sendSilentJsonCommand({ command: 'bt_shell', cmd: reloadCmd });
+    } else {
+      void sendSilentJsonCommand({ command: 'bt_ssh', enabled: true });
+    }
+    setTimeout(() => {
+      if (btReloadCommandInFlightRef.current) {
+        btReloadCommandInFlightRef.current = false;
+        setBtReloadNeeded(false);
+        setIsRestartingRobotBt(false);
+        disconnectFromGigi();
+        addLog(
+          'Restarting Gigi Bluetooth service (~8s). Once restarted, any previously paired computer can connect!',
+          'success'
+        );
+      }
+    }, 3500);
   };
 
   const handleRunBtShellCommand = (cmd: string) => {
@@ -1773,7 +1987,7 @@ function AppContent({
         const friendlyError = isCancelled
           ? 'Connection cancelled: No device was selected.'
           : isOpenFailed
-            ? 'Failed to open Bluetooth serial port. On Windows, try selecting the other "Standard Serial over Bluetooth link" COM port (Outgoing, not Incoming). Otherwise verify Gigi is powered on, paired, and not connected to another tab or computer.'
+            ? 'Failed to open Bluetooth serial port. On Windows, try selecting the other "Standard Serial over Bluetooth link" COM port (Outgoing, not Incoming). If this computer connected to this Gigi previously, remove/forget the robot in your OS Bluetooth settings and pair it again; otherwise verify Gigi is on and not connected to another tab or computer.'
             : errMsg || 'Failed to connect via Web Serial.';
         setConnectionError(friendlyError);
         addLog(`Web Serial link failed: ${friendlyError}`, 'error');
@@ -1857,6 +2071,13 @@ function AppContent({
     btRepairPatchInFlightRef.current = false;
     btRepairPatchActiveRef.current = false;
     btRepairPatchOutputRef.current = '';
+    btSshEnabledRef.current = false;
+    userDesiredBtSshRef.current = false;
+    btRepairNeedSshEnableRef.current = false;
+    btRepairNeedSshRestoreOffRef.current = false;
+    btReloadCommandInFlightRef.current = false;
+    setBtReloadNeeded(false);
+    setIsRestartingRobotBt(false);
     if (activeConnection.current) {
       const conn = activeConnection.current;
       activeConnection.current = null;
@@ -2630,6 +2851,57 @@ Conform strictly to JSON state machine specification:
           )}
         </View>
       </View>
+
+      {connectionStatus === 'connected' && btReloadNeeded && (
+        <View
+          style={{
+            backgroundColor: '#1E293B',
+            borderBottomWidth: 1,
+            borderBottomColor: '#F59E0B',
+            paddingHorizontal: 16,
+            paddingVertical: 10,
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: '#FDE68A', fontSize: 13, flex: 1, minWidth: 220 }}>
+            Bluetooth re-pairing fix staged on Gigi. Restart Gigi Bluetooth now (no power-off needed) so previously paired computers can reconnect.
+          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <TouchableOpacity
+              onPress={handleRestartRobotBluetooth}
+              disabled={isRestartingRobotBt}
+              style={{
+                backgroundColor: '#F59E0B',
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                borderRadius: 6,
+                opacity: isRestartingRobotBt ? 0.6 : 1,
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Apply and restart Gigi Bluetooth"
+            >
+              <Text style={{ color: '#0F172A', fontWeight: '700', fontSize: 12 }}>
+                {isRestartingRobotBt ? 'Restarting...' : 'Apply & Restart Gigi Bluetooth'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => setBtReloadNeeded(false)}
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 6,
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss Bluetooth restart banner"
+            >
+              <Text style={{ color: '#94A3B8', fontSize: 12 }}>Later</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
 
       {/* Tab Navigation */}
       <View style={styles.tabContainer}>
