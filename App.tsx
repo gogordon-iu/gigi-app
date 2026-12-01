@@ -36,7 +36,18 @@ import {
   MotorCalibrationMap,
   CalibrationStatusInfo,
   ChannelScanResult,
+  TelemetryDashboardData,
+  TelemetryEventType,
 } from './src/types';
+import {
+  fetchTelemetryDashboard,
+  formatGroupDisplayName,
+  getConfiguredTelemetryEndpoint,
+  getLocalTelemetryDashboard,
+  normalizeGroupId,
+  setLocalTelemetryEndpoint,
+  trackGroupEvent,
+} from './src/utils/telemetry';
 import { STRATEGY_CATALOG_STR } from './src/constants/strategies';
 import { getActivityMetadata } from './src/constants/activities';
 // Modular View Components
@@ -68,6 +79,20 @@ export default function App() {
   const [decryptedApiKey, setDecryptedApiKey] = useState('');
   const [userRole, setUserRole] = useState<'admin' | 'user' | null>(null);
   const [loggedInUser, setLoggedInUser] = useState('');
+  const [loggedInGroupId, setLoggedInGroupId] = useState('');
+  const loginTrackedRef = useRef<string | null>(null);
+
+  const recordLoginOnce = (groupId: string, displayName: string, detail: string) => {
+    if (loginTrackedRef.current === groupId) return;
+    loginTrackedRef.current = groupId;
+    void trackGroupEvent({
+      groupId,
+      displayName,
+      event: 'login',
+      detail,
+      configEndpoint: (AZURE_OPENAI_CONFIG as any).telemetryEndpoint,
+    });
+  };
 
   const handleLogout = () => {
     try {
@@ -75,14 +100,16 @@ export default function App() {
         localStorage.removeItem('gigi_passcode');
       }
     } catch {}
+    loginTrackedRef.current = null;
     setIsAuthenticated(false);
     setPasscode('');
     setDecryptedApiKey('');
     setUserRole(null);
     setLoggedInUser('');
+    setLoggedInGroupId('');
   };
 
-  const authenticateWithKey = (key: string) => {
+  const authenticateWithKey = (key: string, authMethod: string = 'Passcode') => {
     setAuthError('');
     const trimmed = key.trim();
     const currentAdminPasscode = getAdminPasscode();
@@ -105,7 +132,9 @@ export default function App() {
       setDecryptedApiKey(adminKey);
       setUserRole('admin');
       setLoggedInUser('Admin');
+      setLoggedInGroupId('admin');
       setIsAuthenticated(true);
+      recordLoginOnce('admin', 'Admin', authMethod);
       try {
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('gigi_passcode', currentAdminPasscode);
@@ -148,10 +177,14 @@ export default function App() {
           setAuthError('Access Denied: This account has been revoked.');
           return;
         }
+        const gid = normalizeGroupId(username);
+        const dispName = formatGroupDisplayName(username);
         setDecryptedApiKey(apiKey);
         setUserRole('user');
-        setLoggedInUser(username.replace('_', ' '));
+        setLoggedInUser(dispName);
+        setLoggedInGroupId(gid);
         setIsAuthenticated(true);
+        recordLoginOnce(gid, dispName, authMethod);
         try {
           if (typeof localStorage !== 'undefined') {
             localStorage.setItem('gigi_passcode', trimmed);
@@ -178,10 +211,14 @@ export default function App() {
         }
         try {
           const derivedKey = decrypt((AZURE_OPENAI_CONFIG as any).encryptedApiKey, currentAdminPasscode);
+          const gid = normalizeGroupId(username);
+          const dispName = formatGroupDisplayName(username);
           setDecryptedApiKey(derivedKey);
           setUserRole('user');
-          setLoggedInUser(username.replace('_', ' '));
+          setLoggedInUser(dispName);
+          setLoggedInGroupId(gid);
           setIsAuthenticated(true);
+          recordLoginOnce(gid, dispName, authMethod);
           try {
             if (typeof localStorage !== 'undefined') {
               localStorage.setItem('gigi_passcode', trimmed);
@@ -202,7 +239,7 @@ export default function App() {
   };
 
   const handleAuthenticate = () => {
-    authenticateWithKey(passcode);
+    authenticateWithKey(passcode, 'Code Unlock');
   };
 
   useEffect(() => {
@@ -214,7 +251,7 @@ export default function App() {
         if (keyParam) {
           const cleanUrl = window.location.origin + window.location.pathname;
           window.history.replaceState({}, document.title, cleanUrl);
-          authenticateWithKey(keyParam);
+          authenticateWithKey(keyParam, 'QR / Link Unlock');
           return;
         }
       }
@@ -237,9 +274,11 @@ export default function App() {
             setDecryptedApiKey(adminKey);
             setUserRole('admin');
             setLoggedInUser('Admin');
+            setLoggedInGroupId('admin');
             setIsAuthenticated(true);
+            recordLoginOnce('admin', 'Admin', 'Saved Session');
           } else {
-            authenticateWithKey(trimmed);
+            authenticateWithKey(trimmed, 'Saved Session');
           }
         }
       }
@@ -266,6 +305,7 @@ export default function App() {
           isAuthenticated={isAuthenticated}
           userRole={userRole}
           loggedInUser={loggedInUser}
+          loggedInGroupId={loggedInGroupId}
           handleLogout={handleLogout}
         />
       </SafeAreaView>
@@ -279,6 +319,7 @@ interface AppContentProps {
   isAuthenticated: boolean;
   userRole: 'admin' | 'user' | null;
   loggedInUser: string;
+  loggedInGroupId: string;
   handleLogout: () => void;
 }
 
@@ -288,6 +329,7 @@ function AppContent({
   isAuthenticated,
   userRole,
   loggedInUser,
+  loggedInGroupId,
   handleLogout,
 }: AppContentProps) {
   // Tab Navigation State
@@ -305,6 +347,135 @@ function AppContent({
   const [issuedTokens, setIssuedTokens] = useState<IssuedToken[]>([]);
   const [adminApiKey, setAdminApiKey] = useState('');
   const [activeQrUser, setActiveQrUser] = useState<string | null>(null);
+
+  // Live Group Telemetry States
+  const initialEndpointInfo = getConfiguredTelemetryEndpoint(
+    (AZURE_OPENAI_CONFIG as any).telemetryEndpoint
+  );
+  const [telemetryEndpoint, setTelemetryEndpoint] = useState<string>(initialEndpointInfo.url);
+  const [telemetryEndpointSource, setTelemetryEndpointSource] = useState<
+    'local_override' | 'bundle_config' | 'env' | 'none'
+  >(initialEndpointInfo.source);
+  const [telemetryDashboard, setTelemetryDashboard] = useState<TelemetryDashboardData | null>(() =>
+    getLocalTelemetryDashboard()
+  );
+  const [isSyncingTelemetry, setIsSyncingTelemetry] = useState(false);
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
+  const [isAutoRefreshTelemetry, setIsAutoRefreshTelemetry] = useState(true);
+  const connectedBtNameRef = useRef<string | null>(null);
+
+  const incrementLocalTokenGenerationCount = (groupId: string) => {
+    const normalized = normalizeGroupId(groupId);
+    setIssuedTokens((prev) => {
+      let matched = false;
+      const updated = prev.map((t) => {
+        if (normalizeGroupId(t.username) === normalized) {
+          matched = true;
+          return { ...t, generationCount: (t.generationCount || 0) + 1 };
+        }
+        return t;
+      });
+      if (matched) {
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem('gigi_issued_tokens', JSON.stringify(updated));
+          }
+        } catch {}
+      }
+      return matched ? updated : prev;
+    });
+  };
+
+  const emitUsageEvent = (
+    event: TelemetryEventType,
+    detail: string,
+    explicitRobot?: string | null
+  ) => {
+    const gid = loggedInGroupId || normalizeGroupId(loggedInUser || 'unknown_group');
+    if (
+      event === 'generate_plan' ||
+      event === 'generate_image' ||
+      event === 'generate_interaction'
+    ) {
+      incrementLocalTokenGenerationCount(gid);
+    }
+    void trackGroupEvent({
+      groupId: gid,
+      displayName: loggedInUser || formatGroupDisplayName(gid),
+      event,
+      detail,
+      robot: explicitRobot ?? connectedBtNameRef.current,
+      configEndpoint: (AZURE_OPENAI_CONFIG as any).telemetryEndpoint,
+    }).then(() => {
+      // If running in local-only mode, refresh in-memory dashboard snapshot immediately
+      const epInfo = getConfiguredTelemetryEndpoint((AZURE_OPENAI_CONFIG as any).telemetryEndpoint);
+      if (!epInfo.url) {
+        setTelemetryDashboard(getLocalTelemetryDashboard());
+      }
+    });
+  };
+
+  const refreshTelemetry = async () => {
+    const epInfo = getConfiguredTelemetryEndpoint((AZURE_OPENAI_CONFIG as any).telemetryEndpoint);
+    setTelemetryEndpoint(epInfo.url);
+    setTelemetryEndpointSource(epInfo.source);
+
+    if (!epInfo.url) {
+      setTelemetryError(null);
+      setTelemetryDashboard(getLocalTelemetryDashboard());
+      return;
+    }
+
+    setIsSyncingTelemetry(true);
+    try {
+      const dash = await fetchTelemetryDashboard({
+        configEndpoint: (AZURE_OPENAI_CONFIG as any).telemetryEndpoint,
+      });
+      setTelemetryDashboard(dash);
+      setTelemetryError(null);
+    } catch (err: any) {
+      setTelemetryError(err?.message || 'Unable to reach live telemetry endpoint.');
+    } finally {
+      setIsSyncingTelemetry(false);
+    }
+  };
+
+  const handleSaveTelemetryEndpoint = (url: string) => {
+    setLocalTelemetryEndpoint(url);
+    const epInfo = getConfiguredTelemetryEndpoint((AZURE_OPENAI_CONFIG as any).telemetryEndpoint);
+    setTelemetryEndpoint(epInfo.url);
+    setTelemetryEndpointSource(epInfo.source);
+    setTimeout(() => {
+      void refreshTelemetry();
+    }, 50);
+  };
+
+  useEffect(() => {
+    if (userRole !== 'admin' || activeTab !== 'manager') {
+      return;
+    }
+    let cancelled = false;
+    const runSync = async () => {
+      if (cancelled) return;
+      await refreshTelemetry();
+    };
+    void runSync();
+
+    if (!isAutoRefreshTelemetry) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const intervalId = setInterval(() => {
+      void runSync();
+    }, 15000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(intervalId);
+    };
+  }, [userRole, activeTab, isAutoRefreshTelemetry]);
 
   const handleSaveAdminApiKey = (key: string) => {
     setAdminApiKey(key);
@@ -412,19 +583,19 @@ function AppContent({
     } catch {}
   };
 
-  const copyToClipboard = (text: string) => {
+  const copyToClipboard = (text: string, successMessage: string = 'Token copied to clipboard.') => {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
       navigator.clipboard
         .writeText(text)
         .then(() => {
-          Alert.alert('Copied', 'Token copied to clipboard.');
+          Alert.alert('Copied', successMessage);
         })
         .catch(() => {
-          Alert.alert('Copy Failed', 'Please select and copy the token manually.');
+          Alert.alert('Copy Failed', 'Please select and copy manually.');
         });
       return;
     }
-    Alert.alert('Copied', 'Token copied to clipboard.');
+    Alert.alert('Copied', successMessage);
   };
 
   const exportBackup = () => {
@@ -433,6 +604,7 @@ function AppContent({
         issuedTokens,
         blacklist,
         adminApiKey,
+        telemetryEndpoint,
         exportDate: new Date().toISOString(),
       };
       const jsonString = `data:text/json;charset=utf-8,${encodeURIComponent(
@@ -476,6 +648,9 @@ function AppContent({
           if (backupData.adminApiKey) {
             setAdminApiKey(backupData.adminApiKey);
             localStorage.setItem('gigi_admin_api_key', backupData.adminApiKey);
+          }
+          if (typeof backupData.telemetryEndpoint === 'string' && backupData.telemetryEndpoint.trim()) {
+            handleSaveTelemetryEndpoint(backupData.telemetryEndpoint.trim());
           }
           Alert.alert('Import Success', 'Tokens list and configurations restored successfully!');
           addLog('Tokens database restored from backup file', 'success');
@@ -553,10 +728,18 @@ function AppContent({
   const [scanProgressChannel, setScanProgressChannel] = useState<number | null>(null);
   const [channelScanResult, setChannelScanResult] = useState<ChannelScanResult | null>(null);
 
-  const activeConnection = useRef<{ send: (data: string) => Promise<void>; disconnect: () => void } | null>(null);
+  const activeConnection = useRef<{ send: (data: string) => Promise<void>; disconnect: () => void | Promise<void> } | null>(null);
+  const pendingDisconnectRef = useRef<Promise<void> | null>(null);
+  const connectionAttemptIdRef = useRef<number>(0);
   const dataBuffer = useRef<string>('');
   const handshakeTimeoutRef = useRef<any>(null);
   const fallbackQueryRef = useRef<any>(null);
+  const btRepairPatchTimerRef = useRef<any>(null);
+  const btRepairPatchTimeoutRef = useRef<any>(null);
+  const btRepairPatchAttemptedRef = useRef<boolean>(false);
+  const btRepairPatchInFlightRef = useRef<boolean>(false);
+  const btRepairPatchActiveRef = useRef<boolean>(false);
+  const btRepairPatchOutputRef = useRef<string>('');
   const btSubscription = useRef<any>(null);
   const logsScrollViewRef = useRef<any>(null);
   const pulseAnim = useRef(new Animated.Value(0.4)).current;
@@ -632,6 +815,7 @@ function AppContent({
 
   const processServerMessage = (msg: any) => {
     if (typeof msg.bt_name === 'string' && msg.bt_name) {
+      connectedBtNameRef.current = msg.bt_name;
       setConnectedBtName(msg.bt_name);
     }
 
@@ -654,6 +838,87 @@ function AppContent({
       }
     }
 
+    const scheduleBtRepairHotfix = () => {
+      if (btRepairPatchAttemptedRef.current) return;
+      btRepairPatchAttemptedRef.current = true;
+      const scheduledAttemptId = connectionAttemptIdRef.current;
+      if (btRepairPatchTimerRef.current) clearTimeout(btRepairPatchTimerRef.current);
+      btRepairPatchTimerRef.current = setTimeout(() => {
+        btRepairPatchTimerRef.current = null;
+        if (!activeConnection.current || connectionAttemptIdRef.current !== scheduledAttemptId) return;
+        const btRepairPyScript = [
+          'from pathlib import Path',
+          'import os, re, sys',
+          'try:',
+          '  ch = False',
+          '  ok = 0',
+          '  h = Path("/home/orangepi/Code/gigi/Setup/start_bluetooth_hub.sh")',
+          '  if h.exists():',
+          '    s = h.read_text(encoding="utf-8")',
+          '    if not re.search(r"^(?!\\s*#)[^\\n]*JustWorksRepairing\\s*=\\s*always\\b", s, re.M):',
+          '      if re.search(r"^(?!\\s*#)([^\\n]*)JustWorksRepairing\\s*=\\s*\\w+", s, re.M):',
+          '        h.write_text(re.sub(r"^(?!\\s*#)([^\\n]*)JustWorksRepairing\\s*=\\s*\\w+", r"\\1JustWorksRepairing = always", s, count=1, flags=re.M), encoding="utf-8")',
+          '        ch = True',
+          '      elif "Name = %s\\\\n[Policy]" in s:',
+          '        h.write_text(s.replace("Name = %s\\\\n[Policy]", "Name = %s\\\\nJustWorksRepairing = always\\\\n[Policy]", 1), encoding="utf-8")',
+          '        ch = True',
+          '      elif "Name = %s\\n[Policy]" in s:',
+          '        h.write_text(s.replace("Name = %s\\n[Policy]", "Name = %s\\nJustWorksRepairing = always\\n[Policy]", 1), encoding="utf-8")',
+          '        ch = True',
+          '      else:',
+          '        raise RuntimeError("start_bluetooth_hub.sh main.conf template not found")',
+          '    ok += 1',
+          '  m = Path("/etc/bluetooth/main.conf")',
+          '  if m.exists():',
+          '    c = m.read_text(encoding="utf-8")',
+          '    if not re.search(r"^\\s*JustWorksRepairing\\s*=\\s*always\\b", c, re.M):',
+          '      if re.search(r"^\\s*#?\\s*JustWorksRepairing\\s*=.*$", c, re.M):',
+          '        c = re.sub(r"^\\s*#?\\s*JustWorksRepairing\\s*=.*$", "JustWorksRepairing = always", c, count=1, flags=re.M)',
+          '      elif re.search(r"^\\s*\\[General\\]\\s*$", c, re.M):',
+          '        c = re.sub(r"^(\\s*\\[General\\]\\s*)$", r"\\1\\nJustWorksRepairing = always", c, count=1, flags=re.M)',
+          '      else:',
+          '        c = "[General]\\nJustWorksRepairing = always\\n" + c',
+          '      m.write_text(c, encoding="utf-8")',
+          '      ch = True',
+          '    ok += 1',
+          '  if ok == 0:',
+          '    raise RuntimeError("Bluetooth config files not found")',
+          '  os.sync()',
+          '  print("GIGI_BT_PATCH:" + ("APPLIED" if ch else "ALREADY_OK"))',
+          'except Exception as e:',
+          '  print("GIGI_BT_PATCH:ERROR:" + str(e))',
+          '  sys.exit(1)',
+        ].join('\n');
+        const btRepairB64 = btoa(btRepairPyScript);
+        const btRepairHotfixCmd = `sudo python3 -c "import base64; exec(base64.b64decode('${btRepairB64}').decode('utf-8'))" # GIGI_BT_PATCH:`;
+        btRepairPatchInFlightRef.current = true;
+        btRepairPatchOutputRef.current = '';
+        if (btRepairPatchTimeoutRef.current) clearTimeout(btRepairPatchTimeoutRef.current);
+        btRepairPatchTimeoutRef.current = setTimeout(() => {
+          btRepairPatchTimeoutRef.current = null;
+          if (btRepairPatchInFlightRef.current) {
+            btRepairPatchActiveRef.current = false;
+            btRepairPatchInFlightRef.current = false;
+            btRepairPatchOutputRef.current = '';
+            addLog(
+              'Bluetooth auto-patch did not get a shell response (this robot may be running an older daemon without bt_shell).',
+              'info'
+            );
+          }
+        }, 8000);
+        sendJsonCommand({ command: 'bt_shell', cmd: btRepairHotfixCmd });
+      }, 1200);
+    };
+
+    if (
+      msg.status === 'ready' ||
+      msg.status === 'status' ||
+      msg.status === 'scripts' ||
+      msg.status === 'calib_data'
+    ) {
+      scheduleBtRepairHotfix();
+    }
+
     if (msg.status === 'ready') {
       if (handshakeTimeoutRef.current) {
         clearTimeout(handshakeTimeoutRef.current);
@@ -664,6 +929,11 @@ function AppContent({
         fallbackQueryRef.current = null;
       }
       addLog('Handshake completed successfully!', 'success');
+      emitUsageEvent(
+        'connect_robot',
+        msg.bt_name ? `Connected to ${msg.bt_name}` : 'Connected to Gigi',
+        msg.bt_name || connectedBtNameRef.current
+      );
       if (msg.wifi) {
         setWifiStatus(msg.wifi);
       }
@@ -963,6 +1233,14 @@ function AppContent({
         Alert.alert('Bluetooth SSH Error', msg.message || 'Failed to toggle Bluetooth SSH.');
       }
     } else if (msg.status === 'bt_shell_started') {
+      if (btRepairPatchInFlightRef.current && String(msg.command || '').includes('GIGI_BT_PATCH:')) {
+        btRepairPatchActiveRef.current = true;
+        if (msg.prompt) {
+          setBtShellPrompt(msg.prompt);
+        }
+        return;
+      }
+      btRepairPatchActiveRef.current = false;
       setIsBtShellRunning(true);
       if (msg.prompt) {
         setBtShellPrompt(msg.prompt);
@@ -986,6 +1264,13 @@ function AppContent({
       });
     } else if (msg.status === 'bt_shell_output') {
       const chunk = typeof msg.data === 'string' ? msg.data : '';
+      if (
+        btRepairPatchActiveRef.current ||
+        (btRepairPatchInFlightRef.current && String(msg.command || '').includes('GIGI_BT_PATCH:'))
+      ) {
+        btRepairPatchOutputRef.current += chunk;
+        return;
+      }
       if (chunk) {
         setBtShellEntries((prev) => {
           if (prev.length === 0) {
@@ -1012,6 +1297,35 @@ function AppContent({
         });
       }
     } else if (msg.status === 'bt_shell_result') {
+      if (
+        btRepairPatchActiveRef.current ||
+        (btRepairPatchInFlightRef.current &&
+          (String(msg.command || '').includes('GIGI_BT_PATCH:') ||
+            String(msg.output || '').includes('GIGI_BT_PATCH:') ||
+            btRepairPatchOutputRef.current.includes('GIGI_BT_PATCH:')))
+      ) {
+        if (btRepairPatchTimeoutRef.current) {
+          clearTimeout(btRepairPatchTimeoutRef.current);
+          btRepairPatchTimeoutRef.current = null;
+        }
+        const combinedOut = `${btRepairPatchOutputRef.current}\n${typeof msg.output === 'string' ? msg.output : ''}`;
+        btRepairPatchActiveRef.current = false;
+        btRepairPatchInFlightRef.current = false;
+        btRepairPatchOutputRef.current = '';
+        if (msg.prompt) {
+          setBtShellPrompt(msg.prompt);
+        }
+        if (combinedOut.includes('GIGI_BT_PATCH:APPLIED')) {
+          addLog('Bluetooth re-pairing fix applied & synced to eMMC (safe to reboot Gigi).', 'success');
+        } else if (combinedOut.includes('GIGI_BT_PATCH:ALREADY_OK')) {
+          addLog('Bluetooth re-pairing fix already active on Gigi (eMMC synced).', 'info');
+        } else {
+          const errMatch = combinedOut.match(/GIGI_BT_PATCH:ERROR:(.*)/);
+          const detail = errMatch?.[1]?.trim() || msg.error || `exit code ${msg.returncode ?? 'unknown'}`;
+          addLog(`Bluetooth auto-patch failed on Gigi: ${detail}`, 'error');
+        }
+        return;
+      }
       setIsBtShellRunning(false);
       if (msg.prompt) {
         setBtShellPrompt(msg.prompt);
@@ -1119,6 +1433,11 @@ function AppContent({
     try {
       addLog(`Sending: "${command}"`, 'info');
       await activeConnection.current.send(command + '\n');
+      const trimmedCmd = command.trim();
+      if (/^RUN\s+/i.test(trimmedCmd)) {
+        const targetScript = trimmedCmd.replace(/^RUN\s+/i, '').trim();
+        emitUsageEvent('run_activity', targetScript);
+      }
     } catch (e: any) {
       addLog(`Send failed: ${e.message}`, 'error');
     }
@@ -1203,21 +1522,125 @@ function AppContent({
   };
 
   const connectToGigi = async () => {
+    const attemptId = ++connectionAttemptIdRef.current;
+    const isStaleAttempt = () => connectionAttemptIdRef.current !== attemptId;
     setConnectionError(null);
     setConnectionStatus('connecting');
     addLog(`Initiating ${connectionMode.toUpperCase()} link to Gigi...`, 'info');
 
     if (connectionMode === 'serial') {
+      let openedPort: any = null;
+      let openedReader: any = null;
+      let openedWriter: any = null;
+      const cleanupOpened = async () => {
+        if (openedReader) {
+          try {
+            await openedReader.cancel();
+          } catch (_) {}
+          try {
+            openedReader.releaseLock();
+          } catch (_) {}
+          openedReader = null;
+        }
+        if (openedWriter) {
+          try {
+            await openedWriter.close();
+          } catch (_) {
+          } finally {
+            try {
+              openedWriter.releaseLock();
+            } catch (__) {}
+          }
+          openedWriter = null;
+        }
+        if (openedPort) {
+          try {
+            await openedPort.close();
+          } catch (_) {}
+          openedPort = null;
+        }
+      };
       try {
         if (!(navigator as any).serial) {
           throw new Error('Web Serial API is not supported on this browser. Please use Chrome, Edge, or Opera.');
+        }
+        if (pendingDisconnectRef.current) {
+          addLog('Waiting for previous Bluetooth serial port to finish closing...', 'info');
+          await pendingDisconnectRef.current;
+          if (isStaleAttempt()) return;
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          if (isStaleAttempt()) return;
         }
         addLog('Requesting Web Serial port access...', 'info');
         const port = await (navigator as any).serial.requestPort({
           allowedBluetoothServiceClassIds: ['00001101-0000-1000-8000-00805f9b34fb'],
         });
-        addLog('Opening Serial port at 115200 baud...', 'info');
-        await port.open({ baudRate: 115200, dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none' });
+        openedPort = port;
+        if (isStaleAttempt()) {
+          await cleanupOpened();
+          return;
+        }
+        if (port.readable || port.writable) {
+          try {
+            await port.close();
+            if (isStaleAttempt()) return;
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            if (isStaleAttempt()) return;
+          } catch (closeErr) {
+            console.warn('Pre-open port close skipped:', closeErr);
+          }
+        }
+
+        const openOptions = {
+          baudRate: 115200,
+          dataBits: 8,
+          stopBits: 1,
+          parity: 'none',
+          flowControl: 'none',
+        };
+        const maxOpenAttempts = 3;
+        let lastOpenError: any = null;
+        for (let attempt = 1; attempt <= maxOpenAttempts; attempt++) {
+          if (isStaleAttempt()) {
+            await cleanupOpened();
+            return;
+          }
+          try {
+            addLog(
+              attempt === 1
+                ? 'Opening Serial port at 115200 baud...'
+                : `Retrying Serial port open (attempt ${attempt}/${maxOpenAttempts})...`,
+              'info'
+            );
+            await port.open(openOptions);
+            lastOpenError = null;
+            break;
+          } catch (openErr: any) {
+            lastOpenError = openErr;
+            const openMsg = String(openErr?.message || '');
+            const isRetryable =
+              openErr?.name === 'NetworkError' ||
+              openErr?.name === 'InvalidStateError' ||
+              /failed to open serial port|already open/i.test(openMsg);
+            if (!isRetryable || attempt === maxOpenAttempts) {
+              throw openErr;
+            }
+            if (port.readable || port.writable) {
+              try {
+                await port.close();
+              } catch (_) {}
+            }
+            await new Promise((resolve) => setTimeout(resolve, 700));
+          }
+        }
+        if (lastOpenError) {
+          throw lastOpenError;
+        }
+        if (isStaleAttempt()) {
+          await cleanupOpened();
+          return;
+        }
+
         const isMac = typeof navigator !== 'undefined' && /Macintosh|Mac OS X/i.test(navigator.userAgent);
         if (!isMac) {
           try {
@@ -1225,47 +1648,33 @@ function AppContent({
           } catch (sigErr) {
             console.warn('Failed to set serial control signals:', sigErr);
           }
+          if (isStaleAttempt()) {
+            await cleanupOpened();
+            return;
+          }
         }
 
         const reader = port.readable.getReader();
+        openedReader = reader;
         const decoder = new TextDecoder();
-
-        setConnectionStatus('connected');
-        addLog('Web Serial connection established successfully!', 'success');
-        setIsLoadingScripts(true);
-
-        (async () => {
-          try {
-            while (true) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              if (value) {
-                const chunk = decoder.decode(value);
-                handleIncomingData(chunk);
-              }
-            }
-          } catch (e: any) {
-            addLog(`Serial read error: ${e.message}`, 'error');
-            disconnectFromGigi();
-          } finally {
-            try {
-              reader.releaseLock();
-            } catch (err) {}
-          }
-        })();
-
         const writer = port.writable.getWriter();
+        openedWriter = writer;
         const encoder = new TextEncoder();
         let writeQueue: Promise<void> = Promise.resolve();
+        let isDisconnecting = false;
+        let readLoopPromise: Promise<void> = Promise.resolve();
 
         activeConnection.current = {
           send: async (data: string) => {
-            writeQueue = writeQueue.then(async () => {
+            const nextWrite = writeQueue.then(async () => {
               await writer.write(encoder.encode(data));
             });
-            await writeQueue;
+            writeQueue = nextWrite.catch(() => {});
+            await nextWrite;
           },
           disconnect: async () => {
+            if (isDisconnecting) return;
+            isDisconnecting = true;
             if (handshakeTimeoutRef.current) {
               clearTimeout(handshakeTimeoutRef.current);
               handshakeTimeoutRef.current = null;
@@ -1278,11 +1687,15 @@ function AppContent({
               await reader.cancel();
             } catch (e) {}
             try {
+              await readLoopPromise;
+            } catch (e) {}
+            try {
               reader.releaseLock();
             } catch (e) {}
             try {
               await writer.close();
             } catch (e) {
+            } finally {
               try {
                 writer.releaseLock();
               } catch (err) {}
@@ -1295,6 +1708,14 @@ function AppContent({
             setConnectionStatus('disconnected');
           },
         };
+        // Ownership transferred to activeConnection.current
+        openedPort = null;
+        openedReader = null;
+        openedWriter = null;
+
+        setConnectionStatus('connected');
+        addLog('Web Serial connection established successfully!', 'success');
+        setIsLoadingScripts(true);
 
         if (handshakeTimeoutRef.current) clearTimeout(handshakeTimeoutRef.current);
         handshakeTimeoutRef.current = setTimeout(() => {
@@ -1309,10 +1730,51 @@ function AppContent({
           sendRawCommand('LIST');
           sendRawCommand('CALIB_GET');
         }, isMac ? 2200 : 800);
+
+        readLoopPromise = (async () => {
+          let unexpectedEof = false;
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) {
+                if (!isDisconnecting) {
+                  unexpectedEof = true;
+                }
+                break;
+              }
+              if (value) {
+                const chunk = decoder.decode(value);
+                handleIncomingData(chunk);
+              }
+            }
+          } catch (e: any) {
+            if (!isDisconnecting) {
+              addLog(`Serial read error: ${e.message}`, 'error');
+              disconnectFromGigi();
+            }
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch (err) {}
+            if (unexpectedEof && !isDisconnecting) {
+              addLog('Bluetooth serial connection closed by Gigi.', 'info');
+              disconnectFromGigi();
+            }
+          }
+        })();
       } catch (e: any) {
+        await cleanupOpened();
+        if (isStaleAttempt()) return;
         setConnectionStatus('disconnected');
-        const isCancelled = e.name === 'NotFoundError' || (e.message && e.message.includes('No port selected'));
-        const friendlyError = isCancelled ? 'Connection cancelled: No device was selected.' : e.message;
+        const errMsg = String(e?.message || '');
+        const isCancelled = e?.name === 'NotFoundError' || errMsg.includes('No port selected');
+        const isOpenFailed =
+          e?.name === 'NetworkError' || /failed to open serial port/i.test(errMsg);
+        const friendlyError = isCancelled
+          ? 'Connection cancelled: No device was selected.'
+          : isOpenFailed
+            ? 'Failed to open Bluetooth serial port. On Windows, try selecting the other "Standard Serial over Bluetooth link" COM port (Outgoing, not Incoming). Otherwise verify Gigi is powered on, paired, and not connected to another tab or computer.'
+            : errMsg || 'Failed to connect via Web Serial.';
         setConnectionError(friendlyError);
         addLog(`Web Serial link failed: ${friendlyError}`, 'error');
       }
@@ -1374,6 +1836,7 @@ function AppContent({
   };
 
   const disconnectFromGigi = () => {
+    connectionAttemptIdRef.current += 1;
     if (handshakeTimeoutRef.current) {
       clearTimeout(handshakeTimeoutRef.current);
       handshakeTimeoutRef.current = null;
@@ -1382,11 +1845,32 @@ function AppContent({
       clearTimeout(fallbackQueryRef.current);
       fallbackQueryRef.current = null;
     }
+    if (btRepairPatchTimerRef.current) {
+      clearTimeout(btRepairPatchTimerRef.current);
+      btRepairPatchTimerRef.current = null;
+    }
+    if (btRepairPatchTimeoutRef.current) {
+      clearTimeout(btRepairPatchTimeoutRef.current);
+      btRepairPatchTimeoutRef.current = null;
+    }
+    btRepairPatchAttemptedRef.current = false;
+    btRepairPatchInFlightRef.current = false;
+    btRepairPatchActiveRef.current = false;
+    btRepairPatchOutputRef.current = '';
     if (activeConnection.current) {
-      activeConnection.current.disconnect();
+      const conn = activeConnection.current;
       activeConnection.current = null;
+      const closePromise = Promise.resolve(conn.disconnect())
+        .catch(() => {})
+        .finally(() => {
+          if (pendingDisconnectRef.current === closePromise) {
+            pendingDisconnectRef.current = null;
+          }
+        });
+      pendingDisconnectRef.current = closePromise;
     }
     setConnectionStatus('disconnected');
+    connectedBtNameRef.current = null;
     setConnectedBtName(null);
     setScripts([]);
     setSelectedScript(null);
@@ -1734,6 +2218,7 @@ function AppContent({
         return { ...prev, steps: newSteps };
       });
       addLog(`Image generated successfully: "${filename}"`, 'success');
+      emitUsageEvent('generate_image', `${filename} (${selectedImageSize})`);
     } catch (err: any) {
       addLog(`Image generation failed: ${err.message}`, 'error');
       Alert.alert('Image Error', err.message);
@@ -1817,6 +2302,7 @@ Return strictly valid JSON conforming to this structure:
             ],
             temperature: 0.7,
             response_format: { type: 'json_object' },
+            user: loggedInGroupId || 'anonymous',
           }),
         }
       );
@@ -1833,6 +2319,7 @@ Return strictly valid JSON conforming to this structure:
       setCurrentPlan(parsedPlan);
       setPlannedFolder(null);
       addLog(`Plan generated successfully: "${parsedPlan.activity_title}"`, 'success');
+      emitUsageEvent('generate_plan', parsedPlan.activity_title || activityPrompt.substring(0, 60));
     } catch (err: any) {
       addLog(`LLM Synthesis failed: ${err.message}`, 'error');
       Alert.alert('Synthesis Error', err.message);
@@ -1890,6 +2377,7 @@ Return strictly valid JSON conforming to this structure:
       const payload = JSON.stringify(saveCommandObj);
       await activeConnection.current.send(payload + '\n');
       addLog(`Plan payload dispatched (${Math.round(payload.length / 1024)} KB). Waiting for confirmation...`, 'info');
+      emitUsageEvent('save_plan', currentPlan.activity_title || folderName);
     } catch (e: any) {
       setIsSavingPlan(false);
       addLog(`Deployment failed: ${e.message}`, 'error');
@@ -1962,6 +2450,7 @@ Conform strictly to JSON state machine specification:
             ],
             temperature: 0.2,
             response_format: { type: 'json_object' },
+            user: loggedInGroupId || 'anonymous',
           }),
         }
       );
@@ -1976,6 +2465,10 @@ Conform strictly to JSON state machine specification:
       setCurrentInteraction(parsedJson);
       setPlannedInteractionFolder(null);
       addLog(`Synthesized dynamic interaction: "${parsedJson.interaction_title}" successfully!`, 'success');
+      emitUsageEvent(
+        'generate_interaction',
+        parsedJson.interaction_title || interactionPrompt.substring(0, 60)
+      );
     } catch (err: any) {
       addLog(`Synthesis failed: ${err.message}`, 'error');
       Alert.alert('Synthesis Error', err.message);
@@ -2014,6 +2507,10 @@ Conform strictly to JSON state machine specification:
 
       await activeConnection.current.send(payload + '\n');
       addLog(`Interaction dispatched to robot as "${folderName}".`, 'info');
+      emitUsageEvent(
+        'save_interaction',
+        currentInteraction.interaction_title || folderName
+      );
     } catch (e: any) {
       setIsSavingInteraction(false);
       addLog(`Save failed: ${e.message}`, 'error');
@@ -2368,6 +2865,17 @@ Conform strictly to JSON state machine specification:
           setActiveQrUser={setActiveQrUser}
           exportBackup={exportBackup}
           importBackup={importBackup}
+          telemetryDashboard={telemetryDashboard}
+          isSyncingTelemetry={isSyncingTelemetry}
+          telemetryError={telemetryError}
+          telemetryEndpoint={telemetryEndpoint}
+          telemetryEndpointSource={telemetryEndpointSource}
+          onSaveTelemetryEndpoint={handleSaveTelemetryEndpoint}
+          onRefreshTelemetry={refreshTelemetry}
+          isAutoRefreshTelemetry={isAutoRefreshTelemetry}
+          onToggleAutoRefreshTelemetry={() =>
+            setIsAutoRefreshTelemetry((prev) => !prev)
+          }
         />
       )}
     </View>

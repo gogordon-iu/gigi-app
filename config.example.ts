@@ -6,4 +6,5 @@ export const AZURE_OPENAI_CONFIG = {
   apiVersion: "2025-04-01-preview",
   deploymentName: "gpt-4",
   dalleDeploymentName: "gpt-image-1",
+  telemetryEndpoint: "",
 };

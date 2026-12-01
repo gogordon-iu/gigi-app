@@ -166,16 +166,16 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
                   Chrome on Android connects to Bluetooth Classic using the Web Serial API:
                 </Text>
                 <Text style={{ color: '#475569', fontSize: 11, lineHeight: 16 }}>
-                  1. Make sure <Text style={{ fontWeight: '700' }}>orangepi5pro</Text> is paired in your phone's Android Bluetooth settings first.
+                  1. Make sure <Text style={{ fontWeight: '700' }}>gigi-#number</Text> is paired in your phone's Android Bluetooth settings first.
                   {'\n'}2. Click <Text style={{ fontWeight: '700' }}>Connect to Gigi</Text> below.
                   {'\n'}3. Chrome's device selection prompt will appear (which reads "...wants to connect to a serial port").
-                  {'\n'}4. Select <Text style={{ fontWeight: '700' }}>orangepi5pro</Text> from the list to connect via Bluetooth!
+                  {'\n'}4. Select <Text style={{ fontWeight: '700' }}>gigi-#number</Text> from the list to connect via Bluetooth!
                 </Text>
               </View>
             ) : (
               <Text style={{ color: '#706B8E', fontSize: 13, marginTop: 4, lineHeight: 18 }}>
                 Make sure your Gigi robot is turned on and paired in your computer's Bluetooth settings first.
-                Then click Connect below and choose "orangepi5pro" from the browser list.
+                Then click Connect below and choose "gigi-#number" from the browser list.
               </Text>
             )}
           </View>

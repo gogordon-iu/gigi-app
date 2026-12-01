@@ -37,6 +37,51 @@ export interface IssuedToken {
   createdAt: string;
 }
 
+export type TelemetryEventType =
+  | 'login'
+  | 'connect_robot'
+  | 'generate_plan'
+  | 'generate_image'
+  | 'generate_interaction'
+  | 'save_plan'
+  | 'save_interaction'
+  | 'run_activity';
+
+export interface TelemetryEventRecord {
+  id?: string;
+  timestamp: string;
+  groupId: string;
+  displayName: string;
+  event: TelemetryEventType;
+  detail: string;
+  robot?: string;
+  verified?: boolean;
+}
+
+export interface GroupUsageSummary {
+  groupId: string;
+  displayName: string;
+  totalEvents: number;
+  loginCount: number;
+  planGenerations: number;
+  imageGenerations: number;
+  interactionGenerations: number;
+  savedAssets: number;
+  robotRuns: number;
+  totalGenerations: number;
+  lastActiveAt: string | null;
+  lastEvent: TelemetryEventType | null;
+  lastDetail: string | null;
+  lastRobot: string | null;
+}
+
+export interface TelemetryDashboardData {
+  groups: Record<string, GroupUsageSummary>;
+  recentEvents: TelemetryEventRecord[];
+  fetchedAt: string;
+  source: 'cloud' | 'local';
+}
+
 export type UserRole = 'admin' | 'user' | null;
 
 export type ActiveTab = 'console' | 'activities' | 'calibration' | 'planner' | 'interaction' | 'manager';
