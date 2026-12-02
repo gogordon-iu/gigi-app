@@ -76,6 +76,12 @@ yarn-error.log
 
 # Local secure config
 config.local.ts
+cloudflare-proxy/.dev.vars
+cloudflare-proxy/.wrangler/
+cloudflare-proxy/node_modules/
+
+# Built web output (never commit compiled bundles containing config)
+dist/
 
 
 # Extra ignore rules for clean push

@@ -1,0 +1,11 @@
+{
+  "name": "gigi-cloudflare-proxy",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Zero-leak Cloudflare Worker proxy for Azure OpenAI with server-side auth, rate limiting, and mandatory Google Sheets telemetry",
+  "scripts": {
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy",
+    "test": "node --test test/*.test.js"
+  }
+}

@@ -72,11 +72,16 @@ try {
 
 const PermissionsAndroid = Platform.OS === 'android' ? require('react-native').PermissionsAndroid : null;
 
+const PROXY_ENDPOINT = String((AZURE_OPENAI_CONFIG as any).proxyEndpoint || '')
+  .trim()
+  .replace(/\/+$/, '');
+
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [passcode, setPasscode] = useState('');
   const [authError, setAuthError] = useState('');
   const [decryptedApiKey, setDecryptedApiKey] = useState('');
+  const [sessionToken, setSessionToken] = useState('');
   const [userRole, setUserRole] = useState<'admin' | 'user' | null>(null);
   const [loggedInUser, setLoggedInUser] = useState('');
   const [loggedInGroupId, setLoggedInGroupId] = useState('');
@@ -104,14 +109,55 @@ export default function App() {
     setIsAuthenticated(false);
     setPasscode('');
     setDecryptedApiKey('');
+    setSessionToken('');
     setUserRole(null);
     setLoggedInUser('');
     setLoggedInGroupId('');
   };
 
-  const authenticateWithKey = (key: string, authMethod: string = 'Passcode') => {
+  const authenticateWithKey = async (key: string, authMethod: string = 'Passcode') => {
     setAuthError('');
     const trimmed = key.trim();
+    if (!trimmed) {
+      setAuthError('Access Denied: Please enter a Passcode or Token.');
+      return;
+    }
+
+    // Secure Proxy Mode: verify passcode/token on the Azure Function server (no keys or secrets in browser)
+    if (PROXY_ENDPOINT) {
+      try {
+        const resp = await fetch(`${PROXY_ENDPOINT}/auth/verify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: trimmed }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.ok) {
+          const role = data.role === 'admin' ? 'admin' : 'user';
+          const gid = data.groupId || (role === 'admin' ? 'admin' : 'unknown_group');
+          const dispName = data.displayName || (role === 'admin' ? 'Admin' : gid);
+          setSessionToken(trimmed);
+          setDecryptedApiKey('');
+          setUserRole(role);
+          setLoggedInUser(dispName);
+          setLoggedInGroupId(gid);
+          setIsAuthenticated(true);
+          recordLoginOnce(gid, dispName, authMethod);
+          try {
+            if (typeof localStorage !== 'undefined') {
+              localStorage.setItem('gigi_passcode', trimmed);
+            }
+          } catch {}
+          return;
+        }
+        setAuthError(data.error || 'Access Denied: Invalid Passcode or Token.');
+        return;
+      } catch {
+        setAuthError('Unable to reach authentication server. Please check your connection.');
+        return;
+      }
+    }
+
     const currentAdminPasscode = getAdminPasscode();
     const currentSalt = getTokenSalt();
 
@@ -239,7 +285,7 @@ export default function App() {
   };
 
   const handleAuthenticate = () => {
-    authenticateWithKey(passcode, 'Code Unlock');
+    void authenticateWithKey(passcode, 'Code Unlock');
   };
 
   useEffect(() => {
@@ -251,7 +297,7 @@ export default function App() {
         if (keyParam) {
           const cleanUrl = window.location.origin + window.location.pathname;
           window.history.replaceState({}, document.title, cleanUrl);
-          authenticateWithKey(keyParam, 'QR / Link Unlock');
+          void authenticateWithKey(keyParam, 'QR / Link Unlock');
           return;
         }
       }
@@ -263,6 +309,10 @@ export default function App() {
         const savedPasscode = localStorage.getItem('gigi_passcode');
         if (savedPasscode) {
           const trimmed = savedPasscode.trim();
+          if (PROXY_ENDPOINT) {
+            void authenticateWithKey(trimmed, 'Saved Session');
+            return;
+          }
           const currentAdmin = getAdminPasscode();
           if (trimmed === currentAdmin) {
             let adminKey = localStorage.getItem('gigi_admin_api_key') || '';
@@ -272,13 +322,14 @@ export default function App() {
               } catch {}
             }
             setDecryptedApiKey(adminKey);
+            setSessionToken(trimmed);
             setUserRole('admin');
             setLoggedInUser('Admin');
             setLoggedInGroupId('admin');
             setIsAuthenticated(true);
             recordLoginOnce('admin', 'Admin', 'Saved Session');
           } else {
-            authenticateWithKey(trimmed, 'Saved Session');
+            void authenticateWithKey(trimmed, 'Saved Session');
           }
         }
       }
@@ -302,6 +353,7 @@ export default function App() {
         <AppContent
           decryptedApiKey={decryptedApiKey}
           setDecryptedApiKey={setDecryptedApiKey}
+          sessionToken={sessionToken}
           isAuthenticated={isAuthenticated}
           userRole={userRole}
           loggedInUser={loggedInUser}
@@ -316,6 +368,7 @@ export default function App() {
 interface AppContentProps {
   decryptedApiKey: string;
   setDecryptedApiKey: (key: string) => void;
+  sessionToken: string;
   isAuthenticated: boolean;
   userRole: 'admin' | 'user' | null;
   loggedInUser: string;
@@ -326,6 +379,7 @@ interface AppContentProps {
 function AppContent({
   decryptedApiKey,
   setDecryptedApiKey,
+  sessionToken,
   isAuthenticated,
   userRole,
   loggedInUser,
@@ -392,12 +446,15 @@ function AppContent({
     explicitRobot?: string | null
   ) => {
     const gid = loggedInGroupId || normalizeGroupId(loggedInUser || 'unknown_group');
-    if (
+    const isAiEvent =
       event === 'generate_plan' ||
       event === 'generate_image' ||
-      event === 'generate_interaction'
-    ) {
+      event === 'generate_interaction';
+    if (isAiEvent) {
       incrementLocalTokenGenerationCount(gid);
+      // In proxy mode, AI generation events are logged authoritatively on the server
+      // so skip duplicate client-side telemetry posts.
+      if (PROXY_ENDPOINT) return;
     }
     void trackGroupEvent({
       groupId: gid,
@@ -513,36 +570,88 @@ function AppContent({
     } catch {}
   }, []);
 
-  const generateUserToken = () => {
+  const buildAiRequest = (
+    deployment: string,
+    subpath: string,
+    apiVersion: string,
+    eventName: string,
+    detail: string
+  ): { url: string; headers: Record<string, string> } => {
+    if (PROXY_ENDPOINT) {
+      return {
+        url: `${PROXY_ENDPOINT}/openai/deployments/${encodeURIComponent(deployment)}/${subpath}?api-version=${encodeURIComponent(apiVersion)}`,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+          'X-Gigi-Event': eventName,
+          'X-Gigi-Detail': detail.substring(0, 120),
+        },
+      };
+    }
+    const base = String(AZURE_OPENAI_CONFIG.endpoint || '').replace(/\/+$/, '');
+    return {
+      url: `${base}/openai/deployments/${deployment}/${subpath}?api-version=${apiVersion}`,
+      headers: {
+        'Content-Type': 'application/json',
+        'api-key': decryptedApiKey || (AZURE_OPENAI_CONFIG as any).apiKey || '',
+      },
+    };
+  };
+
+  const generateUserToken = async () => {
     const name = newUserName.trim().toLowerCase().replace(/\s+/g, '_');
     if (!name) {
       Alert.alert('Error', 'Please enter a user name or identifier.');
       return;
     }
 
-    let apiKeyToEmbed = adminApiKey;
-    if (!apiKeyToEmbed) {
+    let token = '';
+    if (PROXY_ENDPOINT) {
       try {
-        if (typeof localStorage !== 'undefined') {
-          apiKeyToEmbed = localStorage.getItem('gigi_admin_api_key') || '';
+        const resp = await fetch(`${PROXY_ENDPOINT}/auth/mint-token`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+          },
+          body: JSON.stringify({ username: name, expiration: newUserExpiration }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok || !data.token) {
+          Alert.alert('Error', data.error || 'Failed to mint token from proxy server.');
+          return;
         }
-      } catch {}
-    }
-    if (!apiKeyToEmbed) {
-      try {
-        apiKeyToEmbed = decrypt((AZURE_OPENAI_CONFIG as any).encryptedApiKey, getAdminPasscode());
-      } catch {}
+        token = data.token;
+      } catch (err: any) {
+        Alert.alert('Error', `Could not reach proxy server: ${err.message}`);
+        return;
+      }
+    } else {
+      let apiKeyToEmbed = adminApiKey;
+      if (!apiKeyToEmbed) {
+        try {
+          if (typeof localStorage !== 'undefined') {
+            apiKeyToEmbed = localStorage.getItem('gigi_admin_api_key') || '';
+          }
+        } catch {}
+      }
+      if (!apiKeyToEmbed) {
+        try {
+          apiKeyToEmbed = decrypt((AZURE_OPENAI_CONFIG as any).encryptedApiKey, getAdminPasscode());
+        } catch {}
+      }
+
+      if (!apiKeyToEmbed) {
+        Alert.alert('Error', 'Azure OpenAI API Key is missing. Please save the API Key in the settings below first.');
+        return;
+      }
+
+      const currentSalt = getTokenSalt();
+      const signature = sha256(name + '|' + newUserExpiration + '|' + apiKeyToEmbed + '|' + currentSalt).substring(0, 16);
+      const rawToken = `${name}|${newUserExpiration}|${apiKeyToEmbed}|${signature}`;
+      token = encrypt(rawToken, currentSalt);
     }
 
-    if (!apiKeyToEmbed) {
-      Alert.alert('Error', 'Azure OpenAI API Key is missing. Please save the API Key in the settings below first.');
-      return;
-    }
-
-    const currentSalt = getTokenSalt();
-    const signature = sha256(name + '|' + newUserExpiration + '|' + apiKeyToEmbed + '|' + currentSalt).substring(0, 16);
-    const rawToken = `${name}|${newUserExpiration}|${apiKeyToEmbed}|${signature}`;
-    const token = encrypt(rawToken, currentSalt);
     setGeneratedToken(token);
     addLog(`Access token generated for ${name} (expires: ${newUserExpiration})`, 'success');
     try {
@@ -2436,13 +2545,16 @@ function AppContent({
       const imageSize = isGptImage && selectedImageSize !== '1024x1024'
         ? '1024x1024'
         : selectedImageSize;
-      const endpoint = `${AZURE_OPENAI_CONFIG.endpoint}/openai/deployments/${AZURE_OPENAI_CONFIG.dalleDeploymentName}/images/generations?api-version=${apiVersion}`;
-      const response = await fetch(endpoint, {
+      const aiReq = buildAiRequest(
+        AZURE_OPENAI_CONFIG.dalleDeploymentName,
+        'images/generations',
+        apiVersion,
+        'generate_image',
+        filename || prompt.substring(0, 60)
+      );
+      const response = await fetch(aiReq.url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'api-key': decryptedApiKey || (AZURE_OPENAI_CONFIG as any).apiKey || '',
-        },
+        headers: aiReq.headers,
         body: JSON.stringify({
           prompt: prompt,
           n: 1,
@@ -2549,25 +2661,26 @@ Return strictly valid JSON conforming to this structure:
   ]
 }`;
 
-      const response = await fetch(
-        `${AZURE_OPENAI_CONFIG.endpoint}/openai/deployments/${AZURE_OPENAI_CONFIG.deploymentName}/chat/completions?api-version=${AZURE_OPENAI_CONFIG.apiVersion}`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'api-key': decryptedApiKey || (AZURE_OPENAI_CONFIG as any).apiKey || '',
-          },
-          body: JSON.stringify({
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: `Activity Description: ${activityPrompt}` },
-            ],
-            temperature: 0.7,
-            response_format: { type: 'json_object' },
-            user: loggedInGroupId || 'anonymous',
-          }),
-        }
+      const planReq = buildAiRequest(
+        AZURE_OPENAI_CONFIG.deploymentName,
+        'chat/completions',
+        AZURE_OPENAI_CONFIG.apiVersion,
+        'generate_plan',
+        activityPrompt.substring(0, 80)
       );
+      const response = await fetch(planReq.url, {
+        method: 'POST',
+        headers: planReq.headers,
+        body: JSON.stringify({
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: `Activity Description: ${activityPrompt}` },
+          ],
+          temperature: 0.7,
+          response_format: { type: 'json_object' },
+          user: loggedInGroupId || 'anonymous',
+        }),
+      });
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -2697,25 +2810,26 @@ Conform strictly to JSON state machine specification:
   }
 }`;
 
-      const response = await fetch(
-        `${AZURE_OPENAI_CONFIG.endpoint}/openai/deployments/${AZURE_OPENAI_CONFIG.deploymentName}/chat/completions?api-version=${AZURE_OPENAI_CONFIG.apiVersion}`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'api-key': decryptedApiKey || (AZURE_OPENAI_CONFIG as any).apiKey || '',
-          },
-          body: JSON.stringify({
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: interactionPrompt },
-            ],
-            temperature: 0.2,
-            response_format: { type: 'json_object' },
-            user: loggedInGroupId || 'anonymous',
-          }),
-        }
+      const interactionReq = buildAiRequest(
+        AZURE_OPENAI_CONFIG.deploymentName,
+        'chat/completions',
+        AZURE_OPENAI_CONFIG.apiVersion,
+        'generate_interaction',
+        interactionPrompt.substring(0, 80)
       );
+      const response = await fetch(interactionReq.url, {
+        method: 'POST',
+        headers: interactionReq.headers,
+        body: JSON.stringify({
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: interactionPrompt },
+          ],
+          temperature: 0.2,
+          response_format: { type: 'json_object' },
+          user: loggedInGroupId || 'anonymous',
+        }),
+      });
 
       if (!response.ok) {
         const errorText = await response.text();

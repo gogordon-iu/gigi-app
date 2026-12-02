@@ -1,0 +1,20 @@
+name = "gigi-openai-proxy"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+
+# Non-secret configuration (safe to commit).
+# Secrets MUST be set via `npx wrangler secret put <NAME>`:
+#   AZURE_API_KEY       (Azure KEY 2)
+#   ADMIN_PASSCODE      (your new strong admin password)
+#   TOKEN_SALT          (64-char random hex string)
+#   TELEMETRY_ENDPOINT  (your Google Apps Script .../exec URL)
+[vars]
+AZURE_ENDPOINT = "https://bl-info-werewolfrobot.openai.azure.com"
+ALLOW_LEGACY_TOKENS = "true"
+LEGACY_TOKEN_SALT = "gigi-token-salt-2026"
+ALLOWED_GROUPS = ""
+REVOKED_GROUPS = ""
+ALLOWED_ORIGINS = "https://gogordon-iu.github.io,http://localhost:3000"
+ALLOWED_DEPLOYMENTS = "gpt-4,gpt-image-1"
+MAX_REQUESTS_PER_HOUR = "60"
+TELEMETRY_TOKEN_SALT = "gigi-token-salt-2026"
