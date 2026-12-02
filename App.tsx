@@ -836,9 +836,10 @@ function AppContent({
     if (!activeConnection.current || connectionAttemptIdRef.current !== scheduledAttemptId) return;
     const btRepairPyScript = [
       'from pathlib import Path',
-      'import glob, os, re, sys',
+      'import glob, os, re, subprocess, sys',
       'try:',
       '  ch = False',
+      '  mic_ch = False',
       '  reload_marker = Path("/run/gigi_bt_jw_unreloaded")',
       '  ok = 0',
       '  h = Path("/home/orangepi/Code/gigi/Setup/start_bluetooth_hub.sh")',
@@ -846,16 +847,33 @@ function AppContent({
       '    s = h.read_text(encoding="utf-8")',
       '    if not re.search(r"^(?!\\s*#)[^\\n]*JustWorksRepairing\\s*=\\s*always\\b", s, re.M):',
       '      if re.search(r"^(?!\\s*#)([^\\n]*)JustWorksRepairing\\s*=\\s*\\w+", s, re.M):',
-      '        h.write_text(re.sub(r"^(?!\\s*#)([^\\n]*)JustWorksRepairing\\s*=\\s*\\w+", r"\\1JustWorksRepairing = always", s, count=1, flags=re.M), encoding="utf-8")',
-      '        ch = True',
+      '        s = re.sub(r"^(?!\\s*#)([^\\n]*)JustWorksRepairing\\s*=\\s*\\w+", r"\\1JustWorksRepairing = always", s, count=1, flags=re.M)',
       '      elif "Name = %s\\\\n[Policy]" in s:',
-      '        h.write_text(s.replace("Name = %s\\\\n[Policy]", "Name = %s\\\\nJustWorksRepairing = always\\\\n[Policy]", 1), encoding="utf-8")',
-      '        ch = True',
+      '        s = s.replace("Name = %s\\\\n[Policy]", "Name = %s\\\\nJustWorksRepairing = always\\\\n[Policy]", 1)',
       '      elif "Name = %s\\n[Policy]" in s:',
-      '        h.write_text(s.replace("Name = %s\\n[Policy]", "Name = %s\\nJustWorksRepairing = always\\n[Policy]", 1), encoding="utf-8")',
-      '        ch = True',
+      '        s = s.replace("Name = %s\\n[Policy]", "Name = %s\\nJustWorksRepairing = always\\n[Policy]", 1)',
       '      else:',
       '        raise RuntimeError("start_bluetooth_hub.sh main.conf template not found")',
+      '      h.write_text(s, encoding="utf-8")',
+      '      ch = True',
+      '    if "USB_MIC_CARD" not in s:',
+      '      mic_block = (',
+      '        "\\n# Configure USB microphone capture gain (e.g., USB PnP Sound Device defaults to 0%)\\n"',
+      '        "for USB_MIC_CARD in $(arecord -l 2>/dev/null | awk \'/^card [0-9]+:.*[Uu][Ss][Bb]/{gsub(\\\":\\\",\\\"\\\",$2); print $2}\' | sort -u); do\\n"',
+      '        "  amixer -c \\"$USB_MIC_CARD\\" sset Mic 75% cap >/dev/null 2>&1 || amixer -c \\"$USB_MIC_CARD\\" sset Capture 75% cap >/dev/null 2>&1 || true\\n"',
+      '        "  amixer -c \\"$USB_MIC_CARD\\" sset \'Auto Gain Control\' on >/dev/null 2>&1 || true\\n"',
+      '        "done\\n"',
+      '      )',
+      '      anchor = "amixer -c 2 set \'Output 2\' 100% >/dev/null 2>&1 || true"',
+      '      if anchor in s:',
+      '        s = s.replace(anchor, anchor + "\\n" + mic_block, 1)',
+      '      elif "DISPLAY_AUDIO_HW=" in s:',
+      '        s = s.replace("DISPLAY_AUDIO_HW=", mic_block + "\\nDISPLAY_AUDIO_HW=", 1)',
+      '      else:',
+      '        s = s.rstrip() + "\\n" + mic_block',
+      '      h.write_text(s, encoding="utf-8")',
+      '      mic_ch = True',
+      '      ch = True',
       '    ok += 1',
       '  m = Path("/etc/bluetooth/main.conf")',
       '  if m.exists():',
@@ -885,9 +903,27 @@ function AppContent({
       '      ip_path.write_text(it, encoding="utf-8")',
       '      reload_marker.write_text("1", encoding="utf-8")',
       '      ch = True',
+      '  ar = subprocess.run(["arecord", "-l"], capture_output=True, text=True)',
+      '  if ar.returncode == 0:',
+      '    cards = sorted(set(re.findall(r"^card\\s+(\\d+):.*usb", ar.stdout, re.I | re.M)))',
+      '    for card in cards:',
+      '      for ctrl in ("Mic", "Capture"):',
+      '        sg = subprocess.run(["amixer", "-c", card, "sget", ctrl], capture_output=True, text=True)',
+      '        if sg.returncode == 0:',
+      '          pcts = [int(x) for x in re.findall(r"\\[(\\d+)%\\]", sg.stdout)]',
+      '          muted = "[off]" in sg.stdout.lower()',
+      '          if muted or (pcts and max(pcts) < 65):',
+      '            subprocess.run(["amixer", "-c", card, "sset", ctrl, "75%", "cap"], capture_output=True)',
+      '            subprocess.run(["amixer", "-c", card, "sset", "Auto Gain Control", "on"], capture_output=True)',
+      '            subprocess.run(["alsactl", "store", card], capture_output=True)',
+      '            mic_ch = True',
+      '            ch = True',
+      '          break',
       '  if ok == 0:',
       '    raise RuntimeError("Bluetooth config files not found")',
       '  os.sync()',
+      '  if mic_ch:',
+      '    print("GIGI_MIC_PATCH:APPLIED")',
       '  unreloaded = reload_marker.exists()',
       '  if ch and unreloaded:',
       '    print("GIGI_BT_PATCH:APPLIED_NEEDS_RELOAD")',
@@ -1481,6 +1517,9 @@ function AppContent({
         } else {
           btRepairNeedSshRestoreOffRef.current = false;
         }
+        if (combinedOut.includes('GIGI_MIC_PATCH:APPLIED')) {
+          addLog('USB microphone gain (75%) auto-patch applied & saved on Gigi.', 'success');
+        }
         if (combinedOut.includes('GIGI_BT_PATCH:APPLIED_NEEDS_RELOAD')) {
           setBtReloadNeeded(true);
           addLog(
@@ -1495,10 +1534,12 @@ function AppContent({
           );
         } else if (combinedOut.includes('GIGI_BT_PATCH:APPLIED')) {
           setBtReloadNeeded(false);
-          addLog('Bluetooth re-pairing fix applied & synced to eMMC.', 'success');
+          if (!combinedOut.includes('GIGI_MIC_PATCH:APPLIED')) {
+            addLog('Bluetooth re-pairing fix applied & synced to eMMC.', 'success');
+          }
         } else if (combinedOut.includes('GIGI_BT_PATCH:ALREADY_OK')) {
           setBtReloadNeeded(false);
-          addLog('Bluetooth re-pairing fix already active on Gigi (eMMC synced).', 'info');
+          addLog('Bluetooth re-pairing & USB mic gain already active on Gigi (eMMC synced).', 'info');
         } else {
           const errMatch = combinedOut.match(/GIGI_BT_PATCH:ERROR:(.*)/);
           const detail = errMatch?.[1]?.trim() || msg.error || `exit code ${msg.returncode ?? 'unknown'}`;
